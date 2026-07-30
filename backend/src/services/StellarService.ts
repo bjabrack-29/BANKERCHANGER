@@ -1,11 +1,17 @@
-// @ts-nocheck
 // ============================================================
 // BANKERCHANGER — Stellar Service
 // Low-level Stellar SDK wrapper for contract interactions.
 // Contributors: implement every function marked TODO.
 // ============================================================
 
-import { Account, Horizon, Keypair, Networks, Operation, rpc, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+import { Account, Address, Horizon, Keypair, Networks, Operation, rpc, StrKey, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+
+declare class EventSource {
+  constructor(url: string);
+  onmessage: ((event: { data: string }) => void) | null;
+  onerror: (() => void) | null;
+  close(): void;
+}
 
 /**
  * Builds, simulates, signs, and submits a Soroban contract invocation.
@@ -48,26 +54,26 @@ export async function invokeContract(
 
   const sourceAccount = await horizonServer.loadAccount(source_keypair.publicKey());
 
+  const contractId = StrKey.decodeContract(contract_address);
   const invokeContractHostFunction = xdr.HostFunction.hostFunctionTypeInvokeContract(
     new xdr.InvokeContractArgs({
-      contractAddress: xdr.ScAddress.contractFromAddress(contract_address),
-      functionName: xdr.ScSymbol.fromString(method),
+      contractAddress: Address.contract(contractId).toScAddress(),
+      functionName: method,
       args,
     }),
   );
 
-  const baseFee = 100; // Base fee in stroops
+  const baseFee = 100;
   let attempts = 0;
   const maxRetries = 3;
 
   while (attempts < maxRetries) {
     try {
-      // Step 1-2: Build transaction
       const transaction = new TransactionBuilder(sourceAccount, {
         fee: (baseFee * (1 + attempts)).toString(),
         networkPassphrase,
       })
-        .addOperation(Operation.invokeHostFunction({ hostFunction: invokeContractHostFunction, auth: [] }))
+        .addOperation(Operation.invokeHostFunction({ func: invokeContractHostFunction, auth: [] }))
         .setTimeout(30)
         .build();
 
@@ -154,10 +160,11 @@ export async function readContractState<T>(
   const sorobanServer = new rpc.Server(rpcUrl);
   const sourceAccount = new Account(Keypair.random().publicKey(), '0');
 
+  const contractId = StrKey.decodeContract(contract_address);
   const invokeContractHostFunction = xdr.HostFunction.hostFunctionTypeInvokeContract(
     new xdr.InvokeContractArgs({
-      contractAddress: xdr.ScAddress.contractFromAddress(contract_address),
-      functionName: xdr.ScSymbol.fromString(method),
+      contractAddress: Address.contract(contractId).toScAddress(),
+      functionName: method,
       args,
     }),
   );
@@ -166,7 +173,7 @@ export async function readContractState<T>(
     fee: '100',
     networkPassphrase,
   })
-    .addOperation(Operation.invokeHostFunction({ hostFunction: invokeContractHostFunction, auth: [] }))
+    .addOperation(Operation.invokeHostFunction({ func: invokeContractHostFunction, auth: [] }))
     .setTimeout(30)
     .build();
 
@@ -175,7 +182,7 @@ export async function readContractState<T>(
     throw new Error(`Simulation error: ${JSON.stringify(response.error)}`);
   }
 
-  const result = (response as Record<string, unknown>).results?.[0] as Record<string, unknown>;
+  const result = ((response as unknown as Record<string, unknown>).results as Array<Record<string, unknown>> | undefined)?.[0] ?? null;
   if (!result || result.status !== 'SUCCESS') {
     throw new Error(
       `Simulation failed${result?.status ? `: ${result.status}` : ' without a result'}`,
@@ -272,7 +279,7 @@ export function subscribeToContractEvents(
  * Throws ParseError for unsupported variants.
  */
 export function parseScVal(scval: xdr.ScVal): unknown {
-  const value = scval as Record<string, unknown>;
+  const value = scval as unknown as Record<string, unknown>;
   const type = scval.switch();
 
   if (type === xdr.ScValType.scvBool()) return (value.b as () => boolean)?.();
@@ -280,11 +287,11 @@ export function parseScVal(scval: xdr.ScVal): unknown {
   if (type === xdr.ScValType.scvI32()) return (value.i32 as () => number)?.();
   if (type === xdr.ScValType.scvU64()) {
     const u64 = (value.u64 as () => bigint)?.();
-    return typeof u64 === 'bigint' ? u64 : u64?.toString();
+    return typeof u64 === 'bigint' ? u64 : String(u64);
   }
   if (type === xdr.ScValType.scvI128()) {
     const i128 = (value.i128 as () => bigint)?.();
-    return typeof i128 === 'bigint' ? i128 : i128?.toString();
+    return typeof i128 === 'bigint' ? i128 : String(i128);
   }
   if (type === xdr.ScValType.scvString()) return (value.str as () => string)?.();
   if (type === xdr.ScValType.scvAddress()) return (value.address as () => string)?.();
@@ -315,7 +322,7 @@ export async function getCurrentBaseFee(): Promise<number> {
   const horizonUrl = process.env.HORIZON_URL ?? 'https://horizon-testnet.stellar.org';
   const horizonServer = new Horizon.Server(horizonUrl);
   const feeStats = await horizonServer.feeStats();
-  return parseInt(feeStats.p70_accepted_fee, 10);
+  return parseInt(feeStats.fee_charged.p70, 10);
 }
 
 /**
